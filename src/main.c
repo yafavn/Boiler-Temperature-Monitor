@@ -28,7 +28,7 @@
 #include "ds18b20.h"
 
 static const char *TAG = "BOILER_MONITOR";
-static const char *APP_VERSION = "1.2.9";
+static const char *APP_VERSION = "1.2.10";
 
 #include "config.h"
 
@@ -328,7 +328,7 @@ void app_main(void)
       
       // הגדרת השכמה מיידית במידה והדוד נדלק (סיגנל הופך ל-1/HIGH)
       esp_sleep_enable_ext0_wakeup(BOILER_SIGNAL_PIN, 1);
-      esp_deep_sleep(5 * 60 * 1000000); // 5 דקות שינה
+      esp_deep_sleep(15 * 60 * 1000000); // 15 דקות שינה
     }
 
     // הפעלת אדמה לחיישן וקריאה
