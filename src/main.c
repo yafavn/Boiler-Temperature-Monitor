@@ -28,7 +28,7 @@
 #include "ds18b20.h"
 
 static const char *TAG = "BOILER_MONITOR";
-static const char *APP_VERSION = "1.2.10";
+static const char *APP_VERSION = "1.2.11";
 
 #include "config.h"
 
@@ -391,7 +391,7 @@ void app_main(void)
     // כיבוי אדמת החיישן לחסכון בחשמל
     gpio_set_direction(GND_SWITCH_PIN, GPIO_MODE_INPUT);
 
-    if (boiler_ac_on)
+        if (boiler_ac_on)
     {
       // אם הדוד דולק: נשארים ערים, וממתינים דקה אחת
       vTaskDelay(pdMS_TO_TICKS(60000));
@@ -400,12 +400,48 @@ void app_main(void)
     {
       // אם הדוד כבוי ומנגנון ה-OTA לא עובד ברקע: נכנסים ל-Deep Sleep
       if (!s_ota_in_progress) {
-        ESP_LOGI(TAG, "Entering Deep Sleep (Wake up in 5m OR instantly when Boiler is ON)...");
         vTaskDelay(pdMS_TO_TICKS(1000));  // נותנים ללוגים להישלח
         
-        // הגדרת השכמה מהירה מהסיגנל (פין 14 עולה ל-HIGH)
+        // הגדרת השכמה מהירה מהסיגנל (פין 14 עולה ל-HIGH במקרה של הדלקת דוד)
         esp_sleep_enable_ext0_wakeup(BOILER_SIGNAL_PIN, 1);
-        esp_deep_sleep(5 * 60 * 1000000); 
+
+        // 1. הגנת סוללה קריטית (מתחת ל-20%)
+        if (current_battery_percent < 20.0f) {
+          ESP_LOGW(TAG, "Battery level critical (%.1f%% < 20%%). Entering indefinite Deep Sleep until AC power returns...", current_battery_percent);
+          vTaskDelay(pdMS_TO_TICKS(1000));
+          esp_deep_sleep_start(); // שינה ללא טיימר - התעוררות רק מסיגנל AC
+        }
+                // 2. לוגיקת שינה לחודשים יולי (6) ואוגוסט (7)
+        else if (timeinfo.tm_mon == 6 || timeinfo.tm_mon == 7) {
+          struct tm target_tm = timeinfo;
+          if (timeinfo.tm_hour >= 5) {
+            target_tm.tm_mday += 1; // אם 05:00 ומעלה - כיוון ל-05:00 של למחרת
+          }
+          target_tm.tm_hour = 5;
+          target_tm.tm_min = 0;
+          target_tm.tm_sec = 0;
+          target_tm.tm_isdst = -1; // סנכרון אוטומטי לשעון קיץ/חורף
+          
+          time_t target_time = mktime(&target_tm);
+          double diff_sec = difftime(target_time, now);
+
+          if (diff_sec > 0) {
+            uint64_t sleep_us = (uint64_t)diff_sec * 1000000ULL;
+            ESP_LOGI(TAG, "July/August schedule active: Sleeping until 05:00 (%s) (%.0f seconds)", 
+                     (timeinfo.tm_hour >= 5) ? "tomorrow" : "today", diff_sec);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            esp_deep_sleep(sleep_us);
+          } else {
+            // fallback במקרה של חישוב לא תקין
+            esp_deep_sleep(15 * 60 * 1000000ULL);
+          }
+        }
+        // 3. שינה סטנדרטית בשאר חודשי השנה (15 דקות בדיוק)
+        else {
+          ESP_LOGI(TAG, "Entering Deep Sleep for 15 minutes (or instantly when Boiler is ON)...");
+          vTaskDelay(pdMS_TO_TICKS(1000));
+          esp_deep_sleep(15 * 60 * 1000000ULL); 
+        }
       } else {
         // מונע השבתה במהלך עדכון קושחה
         ESP_LOGI(TAG, "OTA upgrade is active, holding active mode.");
