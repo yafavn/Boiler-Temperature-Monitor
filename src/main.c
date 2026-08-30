@@ -17,6 +17,7 @@
 #include "esp_sleep.h"
 #include "esp_http_client.h"
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
@@ -28,7 +29,7 @@
 #include "ds18b20.h"
 
 static const char *TAG = "BOILER_MONITOR";
-static const char *APP_VERSION = "1.2.11";
+static const char *APP_VERSION = "1.2.14";
 
 #include "config.h"
 
@@ -65,6 +66,16 @@ static bool s_ota_in_progress = false;
 // מספר ניסיונות חיבור WiFi מקסימליים לפני ויתור
 #define MAXIMUM_WIFI_RETRY 5
 static int s_wifi_retry_num = 0;
+
+// --- פונקציית עזר להגדרת פין ההתעוררות בבטחה ---
+static void setup_wakeup_pin_safety(void)
+{
+    rtc_gpio_init(BOILER_SIGNAL_PIN);
+    rtc_gpio_set_direction(BOILER_SIGNAL_PIN, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_dis(BOILER_SIGNAL_PIN);
+    rtc_gpio_pulldown_en(BOILER_SIGNAL_PIN); // מונע התעוררויות שווא מרעשים כשהפין מנותק/צף
+    esp_sleep_enable_ext0_wakeup(BOILER_SIGNAL_PIN, 1);
+}
 
 // --- פונקציות עזר לסוללה ---
 static float clampf(float x, float lo, float hi)
@@ -224,6 +235,37 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t event_base, 
   }
 }
 
+// --- פונקציית עזר לשליחת דיווח סטטוס ל-MQTT ---
+static void send_telemetry_payload(int boiler_ac_on, float temp_c)
+{
+  int raw = 0, voltage_mv = 0;
+  adc_oneshot_read(adc1_handle, VOLTAGE_ADC_CHANNEL, &raw);
+  adc_cali_raw_to_voltage(cali_handle, raw, &voltage_mv);
+  float battery_voltage = (voltage_mv / 1000.0f) * 2.0f;
+  current_battery_percent = clampf(battery_percent_from_voltage(battery_voltage), 0.0f, 100.0f);
+
+  time_t now;
+  struct tm timeinfo;
+  time(&now);
+  localtime_r(&now, &timeinfo);
+  char strftime_buf[64];
+  strftime(strftime_buf, sizeof(strftime_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+
+  EventBits_t conn_bits = xEventGroupGetBits(s_wifi_event_group);
+  if ((conn_bits & MQTT_CONNECTED_BIT) && mqtt_client != NULL) {
+    char json_payload[256];
+    snprintf(json_payload, sizeof(json_payload),
+             "{\"timestamp\":\"%s\",\"temperature\":%.1f,\"battery_v\":%.3f,\"battery_p\":%.1f,\"boiler_status\":%d,\"version\":\"%s\"}",
+             strftime_buf, temp_c, battery_voltage, current_battery_percent, boiler_ac_on, APP_VERSION);
+
+    esp_mqtt_client_publish(mqtt_client, MQTT_TOPIC_DATA, json_payload, 0, 1, 0);
+    ESP_LOGI(TAG, "Sent data: %s", json_payload);
+    vTaskDelay(pdMS_TO_TICKS(800)); // השהיה קצרה לוודא שהפילוד יצא במלאו מהרשת
+  } else {
+    ESP_LOGW(TAG, "MQTT not connected. Data not sent to broker.");
+  }
+}
+
 void app_main(void)
 {
   // אתחול זיכרון פלאש פנימי
@@ -239,6 +281,7 @@ void app_main(void)
 
   // שמירת זמן ריצת המערכת במילישניות מתחילת האתחול לצורך ניהול ה-Timeout
   int64_t start_time = esp_timer_get_time() / 1000;
+  float last_valid_temp = 0.0f; // שמירת הטמפרטורה האחרונה שנקראה בצורה תקינה
 
   // אתחול פינים ומחלק מתח
   gpio_reset_pin(GND_SWITCH_PIN);
@@ -323,11 +366,15 @@ void app_main(void)
     if (!boiler_ac_on && !s_ota_in_progress && (current_time - start_time > BATTERY_MODE_TIMEOUT_MS))
     {
       ESP_LOGW(TAG, "Battery mode timeout reached (%lld ms). Force sleeping...", current_time - start_time);
-      gpio_set_direction(GND_SWITCH_PIN, GPIO_MODE_INPUT); // כיבוי אדמת החיישן
-      vTaskDelay(pdMS_TO_TICKS(1000)); // לוגים אחרונים
       
-      // הגדרת השכמה מיידית במידה והדוד נדלק (סיגנל הופך ל-1/HIGH)
-      esp_sleep_enable_ext0_wakeup(BOILER_SIGNAL_PIN, 1);
+      // שליחת דיווח OFF עם הטמפרטורה התקינה הבלעדית שנקראה לפני
+      send_telemetry_payload(0, last_valid_temp);
+
+      gpio_set_direction(GND_SWITCH_PIN, GPIO_MODE_INPUT); // כיבוי אדמת החיישן
+      vTaskDelay(pdMS_TO_TICKS(500)); // לוגים אחרונים
+      
+      // הגדרת השכמה מוגנת במידה והדוד נדלק (סיגנל הופך ל-1/HIGH)
+      setup_wakeup_pin_safety();
       esp_deep_sleep(15 * 60 * 1000000); // 15 דקות שינה
     }
 
@@ -355,43 +402,19 @@ void app_main(void)
       if (ds18b20_trigger_temperature_conversion(ds18b20) == ESP_OK)
       {
         vTaskDelay(pdMS_TO_TICKS(800));
-        ds18b20_get_temperature(ds18b20, &temp_c);
+        if (ds18b20_get_temperature(ds18b20, &temp_c) == ESP_OK) {
+          last_valid_temp = temp_c; // עדכון הזיכרון בלבד בקריאה מוצלחת
+        }
       }
     }
 
-    // קריאת סוללה
-    int raw = 0, voltage_mv = 0;
-    adc_oneshot_read(adc1_handle, VOLTAGE_ADC_CHANNEL, &raw);
-    adc_cali_raw_to_voltage(cali_handle, raw, &voltage_mv);
-    float battery_voltage = (voltage_mv / 1000.0f) * 2.0f;
-    current_battery_percent = clampf(battery_percent_from_voltage(battery_voltage), 0.0f, 100.0f);
-
-    // השגת זמן מקומי מסונכרן
-    time_t now;
-    struct tm timeinfo;
-    time(&now);
-    localtime_r(&now, &timeinfo);
-    char strftime_buf[64];
-    strftime(strftime_buf, sizeof(strftime_buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
-
-    // שליחת נתונים רק אם יש חיבור MQTT פעיל
-    EventBits_t conn_bits = xEventGroupGetBits(s_wifi_event_group);
-    if ((conn_bits & MQTT_CONNECTED_BIT) && mqtt_client != NULL) {
-      char json_payload[256];
-      snprintf(json_payload, sizeof(json_payload),
-               "{\"timestamp\":\"%s\",\"temperature\":%.1f,\"battery_v\":%.3f,\"battery_p\":%.1f,\"boiler_status\":%d,\"version\":\"%s\"}",
-               strftime_buf, temp_c, battery_voltage, current_battery_percent, boiler_ac_on, APP_VERSION);
-
-      esp_mqtt_client_publish(mqtt_client, MQTT_TOPIC_DATA, json_payload, 0, 1, 0);
-      ESP_LOGI(TAG, "Sent data: %s", json_payload);
-    } else {
-      ESP_LOGW(TAG, "MQTT not connected. Data not sent to broker.");
-    }
+    // שליחת נתונים שוטפת ל-MQTT
+    send_telemetry_payload(boiler_ac_on, last_valid_temp);
 
     // כיבוי אדמת החיישן לחסכון בחשמל
     gpio_set_direction(GND_SWITCH_PIN, GPIO_MODE_INPUT);
 
-        if (boiler_ac_on)
+    if (boiler_ac_on)
     {
       // אם הדוד דולק: נשארים ערים, וממתינים דקה אחת
       vTaskDelay(pdMS_TO_TICKS(60000));
@@ -402,8 +425,13 @@ void app_main(void)
       if (!s_ota_in_progress) {
         vTaskDelay(pdMS_TO_TICKS(1000));  // נותנים ללוגים להישלח
         
-        // הגדרת השכמה מהירה מהסיגנל (פין 14 עולה ל-HIGH במקרה של הדלקת דוד)
-        esp_sleep_enable_ext0_wakeup(BOILER_SIGNAL_PIN, 1);
+        // הגדרת השכמה מהירה ומוגנת מהסיגנל
+        setup_wakeup_pin_safety();
+
+        time_t now;
+        struct tm timeinfo;
+        time(&now);
+        localtime_r(&now, &timeinfo);
 
         // 1. הגנת סוללה קריטית (מתחת ל-20%)
         if (current_battery_percent < 20.0f) {
@@ -411,7 +439,7 @@ void app_main(void)
           vTaskDelay(pdMS_TO_TICKS(1000));
           esp_deep_sleep_start(); // שינה ללא טיימר - התעוררות רק מסיגנל AC
         }
-                // 2. לוגיקת שינה לחודשים יולי (6) ואוגוסט (7)
+        // 2. לוגיקת שינה לחודשים יולי (6) ואוגוסט (7)
         else if (timeinfo.tm_mon == 6 || timeinfo.tm_mon == 7) {
           struct tm target_tm = timeinfo;
           if (timeinfo.tm_hour >= 5) {
