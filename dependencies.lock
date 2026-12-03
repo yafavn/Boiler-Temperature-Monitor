@@ -39,11 +39,11 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.0.2
+    version: 5.5.0
 direct_dependencies:
 - espressif/ds18b20
 - espressif/mqtt
 - espressif/onewire_bus
 manifest_hash: e8efddc41d1b731eded83e19e3f753a1361cf3f071e9eda018daf7e17c35e47f
 target: esp32
-version: 3.0.0
+version: 2.0.0

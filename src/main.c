@@ -29,7 +29,7 @@
 #include "ds18b20.h"
 
 static const char *TAG = "BOILER_MONITOR";
-static const char *APP_VERSION = "1.2.14";
+static const char *APP_VERSION = "1.2.15";
 
 #include "config.h"
 

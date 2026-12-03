@@ -9,7 +9,7 @@
 #define WIFI_PASS "9093668a"
 
 // MQTT Settings
-#define MQTT_BROKER_IP "192.168.6.234" // רק ה-IP, בלי //:mqtt
+#define MQTT_BROKER_IP "192.168.1.231" // רק ה-IP, בלי //:mqtt
 #define MQTT_PORT 1883                 // הפורט הרגיל של Mosquitto הוא 1883
 #define MQTT_USER "mqttuser"
 #define MQTT_PASSWORD "9093668a"
